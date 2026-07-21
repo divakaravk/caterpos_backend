@@ -1,0 +1,604 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  PLATFORM_ADMIN
+  COMPANY_OWNER
+  COMPANY_ADMIN
+  CATEGORY_OWNER
+  KITCHEN_STAFF
+  DELIVERY_STAFF
+}
+
+enum PlanType {
+  FREE
+  BASIC
+  PRO
+  ENTERPRISE
+}
+
+enum EmploymentType {
+  PERMANENT // on a fixed monthly salary — auto-accrued each month
+  TEMPORARY // hired per-event / paid manually — no monthly accrual
+}
+
+enum SalaryStatus {
+  PENDING // accrued for the month, nothing paid yet
+  PARTIAL // part of the month's salary paid
+  PAID    // month fully settled
+}
+
+enum FoodType {
+  VEG
+  NON_VEG
+  DESSERT // desserts + sweets
+}
+
+enum SessionSlot {
+  MORNING // 06:00–10:00  Tiffin
+  AFTERNOON // 11:00–14:00  Lunch
+  NIGHT // 18:00–22:00  Dinner
+}
+
+enum SessionStatus {
+  SCHEDULED // confirmed, editable, waiting   → Preparation tab
+  PREPARING // in the kitchen                 → Preparation tab
+  DISPATCHED // packed / left kitchen          → Dispatch tab
+  OUT_FOR_DELIVERY // on the way                       → Delivery tab
+  DELIVERED // food handed over               → Completed tab (settlement pending)
+  COMPLETED // delivered AND fully settled     → Completed tab
+  CANCELLED
+}
+
+enum OrderStatus {
+  DRAFT
+  CONFIRMED
+  IN_PROGRESS // at least one session past SCHEDULED, not all delivered yet
+  DELIVERED // every session DELIVERED or COMPLETED, balance may still be due
+  COMPLETED // all sessions COMPLETED (implies balance settled)
+  CANCELLED
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  BANK_TRANSFER
+  CHEQUE
+}
+
+enum PaymentType {
+  ADVANCE
+  INSTALLMENT
+  FINAL
+  REFUND
+}
+
+enum UnitType {
+  PER_PERSON
+  PER_KG
+  PER_PIECE
+  PER_LITRE
+  PER_BOX
+  THALI
+}
+
+model Company {
+  id                     String    @id @default(uuid())
+  name                   String
+  slug                   String    @unique
+  phone                  String
+  email                  String?
+  address                String?
+  logoUrl                String?
+  gstin                  String?
+  plan                   PlanType  @default(FREE)
+  isActive               Boolean   @default(true)
+  hasCompletedOnboarding Boolean   @default(false)
+  maxStaff               Int       @default(10)
+  maxOrdersPerMonth      Int       @default(100)
+  trialEndsAt            DateTime?
+  subscriptionEndsAt     DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  staff         Staff[]
+  customers     Customer[]
+  categories    Category[]
+  menuItems     MenuItem[]
+  orders        Order[]
+  venues        Venue[]
+  sessions      OrderSession[]
+  sessionItems  SessionItem[]
+  payments      Payment[]
+  notifications NotificationLog[]
+  addresses     Address[]
+  contractors         Contractor[]
+  contractorWorkers   ContractorWorker[]
+  contractorTypes     ContractorType[]
+  contractorProfiles  ContractorProfile[]
+  supplierTypes       SupplierType[]
+  suppliers           Supplier[]
+  groceryBills        GroceryBill[]
+  groceryItems        GroceryItem[]
+  salaryRecords       SalaryRecord[]
+  salaryRevisions     SalaryRevision[]
+}
+
+model Staff {
+  id         String    @id @default(uuid())
+  companyId  String
+  company    Company   @relation(fields: [companyId], references: [id])
+  name       String
+  phone      String
+  role       Role
+  // Payroll: PERMANENT staff are on a fixed monthlySalary that the monthly cron
+  // snapshots into a SalaryRecord each month; TEMPORARY staff are paid manually
+  // and are skipped by the accrual job.
+  employmentType EmploymentType @default(PERMANENT)
+  monthlySalary  Decimal        @default(0) @db.Decimal(12, 2)
+  fcmToken   String?
+  categoryId String?
+  category   Category? @relation(fields: [categoryId], references: [id])
+  isActive   Boolean   @default(true)
+  // Device binding for OTP-less login. Null until the first successful login,
+  // then locked to that device; a different device is rejected until an admin
+  // clears this (staff reset-device), which unbinds and lets a new phone bind.
+  deviceId   String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  orders           Order[]
+  otpCodes         OtpCode[]
+  assignedSessions OrderSession[] @relation("SessionAssignedStaff")
+  verifiedPayments Payment[]      @relation("PaymentVerifiedBy")
+  salaryRecords    SalaryRecord[]
+  salaryRevisions  SalaryRevision[]
+
+  @@unique([phone, companyId])
+  @@index([companyId])
+}
+
+/// Audit trail of every change to a staff member's base [Staff.monthlySalary].
+/// Written on create (0 → initial) and on each edit that changes the amount, so
+/// the timeline of "salary was X from this date, became Y on that date" — and
+/// the difference — is preserved. Distinct from [SalaryRecord], which is the
+/// per-month payroll ledger snapshotted by the cron.
+model SalaryRevision {
+  id          String   @id @default(uuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id])
+  staffId     String
+  staff       Staff    @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  oldAmount   Decimal  @default(0) @db.Decimal(12, 2)
+  newAmount   Decimal  @default(0) @db.Decimal(12, 2)
+  changedById String? // staff id of the admin who made the change
+  createdAt   DateTime @default(now())
+
+  @@index([companyId, staffId])
+}
+
+/// One month's payroll row for a staff member. The monthly cron generates one
+/// per active PERMANENT staff on the 1st of each month, snapshotting their
+/// current monthlySalary into amountDue (so a raise/cut only affects future
+/// months — history is preserved). An admin settles it manually: amountPaid +
+/// status + paidAt. Unique per staff per (year, month) makes the cron idempotent.
+model SalaryRecord {
+  id         String       @id @default(uuid())
+  companyId  String
+  company    Company      @relation(fields: [companyId], references: [id])
+  staffId    String
+  staff      Staff        @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  year       Int // e.g. 2026
+  month      Int // 1–12
+  amountDue  Decimal      @default(0) @db.Decimal(12, 2) // snapshot of monthlySalary at accrual
+  amountPaid Decimal      @default(0) @db.Decimal(12, 2)
+  status     SalaryStatus @default(PENDING)
+  paidAt     DateTime?
+  notes      String?
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  @@unique([staffId, year, month])
+  @@index([companyId, year, month])
+}
+
+model OtpCode {
+  id        String   @id @default(uuid())
+  phone     String
+  code      String
+  expiresAt DateTime
+  used      Boolean  @default(false)
+  staffId   String?
+  staff     Staff?   @relation(fields: [staffId], references: [id])
+  createdAt DateTime @default(now())
+}
+
+model Customer {
+  id           String    @id @default(uuid())
+  companyId    String
+  company      Company   @relation(fields: [companyId], references: [id])
+  name         String
+  phone        String // primary contact number
+  altPhone     String? // second contact number
+  contactName  String? // on-site / support contact person
+  contactPhone String? // their number
+  email        String?
+  fcmToken     String?
+  addresses    Address[]
+  orders       Order[]
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([phone, companyId]) // phone unique PER TENANT, not globally
+  @@index([companyId])
+}
+
+model Address {
+  id           String         @id @default(uuid())
+  companyId    String
+  company      Company        @relation(fields: [companyId], references: [id])
+  customerId   String
+  customer     Customer       @relation(fields: [customerId], references: [id])
+  label        String // "Home", "Hall", "Office"
+  line1        String // Address 1
+  line2        String? // Address 2
+  city         String?
+  state        String?
+  pincode      String?
+  landmark     String?
+  mapsLink     String?
+  contactName  String?
+  contactPhone String?
+  isDefault    Boolean        @default(false)
+  sessions     OrderSession[]
+  createdAt    DateTime       @default(now())
+
+  @@index([companyId])
+}
+
+model Category {
+  id          String     @id @default(uuid())
+  companyId   String
+  company     Company    @relation(fields: [companyId], references: [id])
+  name        String
+  description String?
+  sortOrder   Int        @default(0)
+  isActive    Boolean    @default(true)
+  menuItems   MenuItem[]
+  staff       Staff[]
+  createdAt   DateTime   @default(now())
+
+  @@index([companyId])
+}
+
+model MenuItem {
+  id          String         @id @default(uuid())
+  companyId   String
+  company     Company        @relation(fields: [companyId], references: [id])
+  categoryId  String?
+  category    Category?      @relation(fields: [categoryId], references: [id])
+  name        String
+  description String?
+  foodType    FoodType       @default(VEG) // drives Veg/Non-Veg/Dessert UI
+  isAvailable Boolean        @default(true)
+  // Pricing removed: a menu item is a catalogue dish (name + food type +
+  // details) with no price of its own. Money is now a per-plate rate captured
+  // per OrderSession (see OrderSession.perHeadRate), charged rate x headCount.
+  sessionItems SessionItem[]
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  @@index([companyId, foodType])
+}
+
+model Venue {
+  id          String         @id @default(uuid())
+  companyId   String
+  company     Company        @relation(fields: [companyId], references: [id])
+  name        String // "Sri Krishna Thirumana Mahal"
+  fullAddress String?
+  city        String?
+  state       String?
+  pincode     String?
+  landmark    String?
+  mapsLink    String?
+  isActive    Boolean        @default(true)
+  sessions    OrderSession[]
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  @@index([companyId])
+}
+
+model Order {
+  id          String      @id @default(uuid())
+  companyId   String
+  company     Company     @relation(fields: [companyId], references: [id])
+  orderNumber String // CAT-YYYYMM-XXXX (unique per tenant — see @@unique below)
+  customerId  String
+  customer    Customer    @relation(fields: [customerId], references: [id])
+  status      OrderStatus @default(DRAFT)
+  eventTypes  String[] // union of session event types, e.g. ["Marriage","Reception"]
+  notes       String?
+
+  // money (aggregate of all sessions)
+  subtotal      Decimal @default(0) @db.Decimal(12, 2)
+  taxPercent    Decimal @default(0) @db.Decimal(5, 2)
+  taxAmount     Decimal @default(0) @db.Decimal(12, 2)
+  serviceCharge Decimal @default(0) @db.Decimal(12, 2)
+  extraCharges  Decimal @default(0) @db.Decimal(12, 2)
+  totalAmount   Decimal @default(0) @db.Decimal(12, 2)
+  advancePaid   Decimal @default(0) @db.Decimal(12, 2)
+  balanceDue    Decimal @default(0) @db.Decimal(12, 2)
+
+  createdById   String
+  createdBy     Staff             @relation(fields: [createdById], references: [id])
+  sessions      OrderSession[]
+  payments      Payment[]
+  notifications NotificationLog[]
+  contractor    Contractor?
+  groceryBills  GroceryBill[]
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  @@unique([companyId, orderNumber])
+  @@index([companyId, status])
+}
+
+model OrderSession {
+  id        String  @id @default(uuid())
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id])
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  label     String? // optional "Reception Lunch"
+  eventType String // "Marriage" | "Reception" | "Birthday"...
+  eventDate DateTime
+  slot      SessionSlot // MORNING | AFTERNOON | NIGHT
+  serveTime String? // exact "13:00" if needed
+  headCount Int
+
+  // delivery location: a saved customer address and/or a mandapam
+  addressId String?
+  address   Address? @relation(fields: [addressId], references: [id])
+  venueId   String?
+  venue     Venue?   @relation(fields: [venueId], references: [id])
+
+  // operational pipeline
+  status           SessionStatus @default(SCHEDULED)
+  assignedStaffId  String?
+  assignedStaff    Staff?        @relation("SessionAssignedStaff", fields: [assignedStaffId], references: [id])
+  preparedAt       DateTime?
+  dispatchedAt     DateTime?
+  outForDeliveryAt DateTime?
+  deliveredAt      DateTime?
+  completedAt      DateTime?
+
+  // money for THIS session — quoted as a per-plate (per-head) rate the user
+  // enters; the session total is simply perHeadRate x headCount.
+  perHeadRate     Decimal @default(0) @db.Decimal(10, 2) // INPUT: rate per plate/leaf
+  sessionSubtotal Decimal @default(0) @db.Decimal(12, 2) // = perHeadRate x headCount
+
+  items     SessionItem[]
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+
+  @@index([companyId, eventDate, slot, status])
+}
+
+model SessionItem {
+  id           String       @id @default(uuid())
+  companyId    String
+  company      Company      @relation(fields: [companyId], references: [id])
+  sessionId    String
+  session      OrderSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  menuItemId   String
+  menuItem     MenuItem     @relation(fields: [menuItemId], references: [id])
+  foodType     FoodType // snapshot, for grouping in UI/kitchen ticket
+  unitType     UnitType // snapshot of the unit picked at order time
+  nameSnapshot String // snapshot of item name at order time
+  quantity     Decimal      @db.Decimal(10, 3)
+  unitPrice    Decimal      @db.Decimal(10, 2) // snapshot of price at order time
+  totalPrice   Decimal      @db.Decimal(12, 2)
+  notes        String?
+
+  @@index([companyId])
+}
+
+model Payment {
+  id              String        @id @default(uuid())
+  companyId       String
+  company         Company       @relation(fields: [companyId], references: [id])
+  orderId         String
+  order           Order         @relation(fields: [orderId], references: [id])
+  amount          Decimal       @db.Decimal(10, 2)
+  method          PaymentMethod
+  paymentType     PaymentType
+  referenceNumber String?
+  chequeDate      DateTime?
+  isVerified      Boolean       @default(false)
+  verifiedById    String?
+  verifiedBy      Staff?        @relation("PaymentVerifiedBy", fields: [verifiedById], references: [id])
+  notes           String?
+  paidAt          DateTime      @default(now())
+  createdAt       DateTime      @default(now())
+
+  @@index([companyId])
+}
+
+model NotificationLog {
+  id        String   @id @default(uuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id])
+  orderId   String?
+  order     Order?   @relation(fields: [orderId], references: [id])
+  type      String
+  recipient String
+  template  String
+  message   String
+  status    String
+  sentAt    DateTime @default(now())
+
+  @@index([companyId])
+}
+
+/// Lookup: kinds of grocery vendors (e.g. Vegetables, Dairy, General).
+model SupplierType {
+  id          String     @id @default(uuid())
+  companyId   String
+  company     Company    @relation(fields: [companyId], references: [id])
+  name        String
+  description String?
+  sortOrder   Int        @default(0)
+  isActive    Boolean    @default(true)
+  suppliers   Supplier[]
+  createdAt   DateTime   @default(now())
+
+  @@index([companyId])
+}
+
+/// Master supplier directory — linked to a [SupplierType].
+model Supplier {
+  id             String       @id @default(uuid())
+  companyId      String
+  company        Company      @relation(fields: [companyId], references: [id])
+  supplierTypeId String
+  supplierType   SupplierType @relation(fields: [supplierTypeId], references: [id])
+  name           String
+  phone          String?
+  address        String?
+  isActive       Boolean      @default(true)
+  groceryBills   GroceryBill[]
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([companyId])
+  @@index([supplierTypeId])
+}
+
+/// Lookup: kinds of labour roles (e.g. Head Cook, Helper, Server).
+model ContractorType {
+  id          String              @id @default(uuid())
+  companyId   String
+  company     Company             @relation(fields: [companyId], references: [id])
+  name        String
+  description String?
+  sortOrder   Int                 @default(0)
+  isActive    Boolean             @default(true)
+  profiles    ContractorProfile[]
+  contractors Contractor[]
+  createdAt   DateTime            @default(now())
+
+  @@index([companyId])
+}
+
+/// Master contractor directory — linked to a [ContractorType].
+model ContractorProfile {
+  id               String         @id @default(uuid())
+  companyId        String
+  company          Company        @relation(fields: [companyId], references: [id])
+  contractorTypeId String
+  contractorType   ContractorType @relation(fields: [contractorTypeId], references: [id])
+  name             String
+  phone            String
+  altPhone         String?
+  isActive         Boolean        @default(true)
+  orderAssignments Contractor[]
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@index([companyId])
+  @@index([contractorTypeId])
+}
+
+/// Post-confirmation labour: the single head contractor for an order (name + a
+/// primary and an optional alternate phone) plus the crew of sub-workers under
+/// them. One per order. Recording this — and a grocery bill — is required
+/// before any of the order's sessions may be dispatched.
+model Contractor {
+  id             String             @id @default(uuid())
+  companyId      String
+  company        Company            @relation(fields: [companyId], references: [id])
+  orderId        String             @unique
+  order          Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  profileId        String?
+  profile          ContractorProfile? @relation(fields: [profileId], references: [id])
+  contractorTypeId String?
+  contractorType   ContractorType?    @relation(fields: [contractorTypeId], references: [id])
+  name             String
+  phone          String // primary contact
+  altPhone       String? // alternate contact
+  /// Labour cost agreed for this order — required before the order may be completed.
+  agreedAmount   Decimal            @default(0) @db.Decimal(12, 2)
+  amountPaid     Decimal            @default(0) @db.Decimal(12, 2)
+  paymentStatus  SalaryStatus       @default(PENDING)
+  paidAt         DateTime?
+  paymentNotes   String?
+  workers        ContractorWorker[]
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  @@index([companyId])
+}
+
+/// A sub-worker under a [Contractor]. Name required; phone optional; salary tracked
+/// per worker — the head [Contractor.agreedAmount] is the crew total for payment.
+model ContractorWorker {
+  id           String     @id @default(uuid())
+  companyId    String
+  company      Company    @relation(fields: [companyId], references: [id])
+  contractorId String
+  contractor   Contractor @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  name         String
+  phone        String?
+  agreedAmount Decimal    @default(0) @db.Decimal(12, 2)
+  createdAt    DateTime   @default(now())
+
+  @@index([companyId])
+  @@index([contractorId])
+}
+
+/// A grocery bill attached to an order. Line items are read from the uploaded
+/// bill (on-device OCR in the app, then reviewed) and posted here; the original
+/// image is optionally stored in S3. Multiple bills per order are allowed.
+model GroceryBill {
+  id          String        @id @default(uuid())
+  companyId   String
+  company     Company       @relation(fields: [companyId], references: [id])
+  orderId     String
+  order       Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  supplierId  String?
+  supplier    Supplier?     @relation(fields: [supplierId], references: [id])
+  vendorName  String?
+  imageUrl    String?
+  totalAmount Decimal       @default(0) @db.Decimal(12, 2)
+  items       GroceryItem[]
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  @@index([companyId, orderId])
+}
+
+/// One line on a [GroceryBill]. Quantity is free text ("2 kg", "5 nos") because
+/// OCR output is irregular; cost is the line amount.
+model GroceryItem {
+  id        String      @id @default(uuid())
+  companyId String
+  company   Company     @relation(fields: [companyId], references: [id])
+  billId    String
+  bill      GroceryBill @relation(fields: [billId], references: [id], onDelete: Cascade)
+  name      String
+  quantity  String?
+  cost      Decimal     @default(0) @db.Decimal(12, 2)
+  createdAt DateTime    @default(now())
+
+  @@index([companyId])
+  @@index([billId])
+}
