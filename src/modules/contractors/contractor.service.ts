@@ -73,7 +73,7 @@ export async function upsertForOrder(
   data: UpsertContractorInput,
 ) {
   await assertOrder(orderId, companyId);
-  const workers = (data.workers ?? []).filter((w) => w.name.trim().length > 0);
+  let workers = (data.workers ?? []).filter((w) => w.name.trim().length > 0);
 
   // Resolve head contractor from master profile when profileId is given.
   let profileId: string | null = data.profileId ?? null;
@@ -85,6 +85,7 @@ export async function upsertForOrder(
   if (profileId) {
     const profile = await db.contractorProfile.findFirst({
       where: { id: profileId, companyId, isActive: true },
+      include: { workers: { orderBy: { createdAt: 'asc' as const } } },
     });
     if (!profile) {
       throw Object.assign(new Error('Contractor profile not found'), { status: 404 });
@@ -93,6 +94,16 @@ export async function upsertForOrder(
     name = profile.name;
     phone = profile.phone;
     altPhone = profile.altPhone;
+    // When the client sends no crew, copy the directory profile's sub-workers.
+    if (workers.length === 0 && profile.workers.length > 0) {
+      workers.push(
+        ...profile.workers.map((w) => ({
+          name: w.name,
+          phone: w.phone,
+          agreedAmount: 0,
+        })),
+      );
+    }
   } else {
     const type = await db.contractorType.findFirst({
       where: { id: contractorTypeId, companyId, isActive: true },

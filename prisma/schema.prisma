@@ -1,5 +1,5 @@
 generator client {
-  provider = "prisma-client"
+  provider = "prisma-client-js"
   output   = "../src/generated/prisma"
 }
 
@@ -118,16 +118,18 @@ model Company {
   payments      Payment[]
   notifications NotificationLog[]
   addresses     Address[]
-  contractors         Contractor[]
-  contractorWorkers   ContractorWorker[]
-  contractorTypes     ContractorType[]
-  contractorProfiles  ContractorProfile[]
-  supplierTypes       SupplierType[]
-  suppliers           Supplier[]
-  groceryBills        GroceryBill[]
-  groceryItems        GroceryItem[]
-  salaryRecords       SalaryRecord[]
-  salaryRevisions     SalaryRevision[]
+  contractors              Contractor[]
+  contractorWorkers        ContractorWorker[]
+  contractorTypes          ContractorType[]
+  contractorProfiles       ContractorProfile[]
+  contractorProfileWorkers ContractorProfileWorker[]
+  supplierTypes            SupplierType[]
+  suppliers                Supplier[]
+  supplierWorkers          SupplierWorker[]
+  groceryBills             GroceryBill[]
+  groceryItems             GroceryItem[]
+  salaryRecords            SalaryRecord[]
+  salaryRevisions          SalaryRevision[]
 }
 
 model Staff {
@@ -475,12 +477,28 @@ model Supplier {
   phone          String?
   address        String?
   isActive       Boolean      @default(true)
+  workers        SupplierWorker[]
   groceryBills   GroceryBill[]
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
   @@index([companyId])
   @@index([supplierTypeId])
+}
+
+/// Sub-contact / helper under a directory [Supplier] (name + optional phone).
+model SupplierWorker {
+  id         String   @id @default(uuid())
+  companyId  String
+  company    Company  @relation(fields: [companyId], references: [id])
+  supplierId String
+  supplier   Supplier @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  name       String
+  phone      String?
+  createdAt  DateTime @default(now())
+
+  @@index([companyId])
+  @@index([supplierId])
 }
 
 /// Lookup: kinds of labour roles (e.g. Head Cook, Helper, Server).
@@ -501,21 +519,37 @@ model ContractorType {
 
 /// Master contractor directory — linked to a [ContractorType].
 model ContractorProfile {
-  id               String         @id @default(uuid())
+  id               String                   @id @default(uuid())
   companyId        String
-  company          Company        @relation(fields: [companyId], references: [id])
+  company          Company                  @relation(fields: [companyId], references: [id])
   contractorTypeId String
-  contractorType   ContractorType @relation(fields: [contractorTypeId], references: [id])
+  contractorType   ContractorType           @relation(fields: [contractorTypeId], references: [id])
   name             String
   phone            String
   altPhone         String?
-  isActive         Boolean        @default(true)
+  isActive         Boolean                  @default(true)
+  workers          ContractorProfileWorker[]
   orderAssignments Contractor[]
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
+  createdAt        DateTime                 @default(now())
+  updatedAt        DateTime                 @updatedAt
 
   @@index([companyId])
   @@index([contractorTypeId])
+}
+
+/// Sub-worker under a directory [ContractorProfile] (name + optional phone).
+model ContractorProfileWorker {
+  id        String            @id @default(uuid())
+  companyId String
+  company   Company           @relation(fields: [companyId], references: [id])
+  profileId String
+  profile   ContractorProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  name      String
+  phone     String?
+  createdAt DateTime          @default(now())
+
+  @@index([companyId])
+  @@index([profileId])
 }
 
 /// Post-confirmation labour: the single head contractor for an order (name + a
